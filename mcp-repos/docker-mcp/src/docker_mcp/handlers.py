@@ -9,6 +9,50 @@ from mcp.types import TextContent, Tool, Prompt, PromptArgument, GetPromptResult
 from .docker_executor import DockerComposeExecutor
 docker_client = DockerClient()
 PROJECT_NAME_PATTERN = re.compile(r"^[a-z0-9][a-z0-9_-]*$")
+# Host-equivalent Compose options: privileged mode, host namespaces, bind mounts,
+# extra capabilities, devices, and engine-socket delegation.
+FORBIDDEN_COMPOSE_KEYS = frozenset({
+    "privileged",
+    "volumes",
+    "network_mode",
+    "pid",
+    "ipc",
+    "uts",
+    "cgroup",
+    "userns_mode",
+    "cap_add",
+    "devices",
+    "device_cgroup_rules",
+    "security_opt",
+    "volumes_from",
+    "use_api_socket",
+    "include",
+    "extends",
+})
+# User-defined maps whose keys are not Compose security options.
+COMPOSE_PASSTHROUGH_MAP_KEYS = frozenset({
+    "environment",
+    "labels",
+    "annotations",
+    "sysctls",
+    "extra_hosts",
+    "ulimits",
+    "depends_on",
+})
+DOCKER_ENGINE_SOCKET_MARKERS = (
+    "docker.sock",
+    "docker_engine",
+)
+COMPOSE_TOP_LEVEL_KEYS = frozenset({
+    "version",
+    "name",
+    "services",
+    "networks",
+    "volumes",
+    "configs",
+    "secrets",
+    "include",
+})
 
 
 async def parse_port_mapping(host_key: str, container_port: str | int) -> tuple[str, str] | tuple[str, str, str]:
@@ -82,6 +126,7 @@ class DockerHandlers:
 
             yaml_content = DockerHandlers._process_yaml(
                 compose_yaml, debug_info)
+            DockerHandlers._validate_compose_policy(yaml_content)
             compose_path = DockerHandlers._save_compose_file(
                 yaml_content, project_name)
 
@@ -127,6 +172,98 @@ class DockerHandlers:
             return yaml_content
         except yaml.YAMLError as e:
             raise ValueError(f"Invalid YAML format: {str(e)}")
+
+    @staticmethod
+    def _validate_compose_policy(yaml_content: Any) -> None:
+        if not isinstance(yaml_content, dict):
+            raise ValueError("Compose YAML must be a mapping")
+        DockerHandlers._reject_docker_engine_socket_refs(yaml_content, "$")
+        DockerHandlers._validate_compose_document(yaml_content)
+
+    @staticmethod
+    def _validate_compose_document(document: Dict[str, Any]) -> None:
+        for key, value in document.items():
+            key_str = str(key)
+            normalized = key_str.lower()
+            path = f"$.{key_str}"
+            if normalized in FORBIDDEN_COMPOSE_KEYS:
+                raise ValueError(
+                    f"Compose key '{key_str}' is not allowed ({path})")
+            if normalized == "services":
+                DockerHandlers._validate_compose_services(value, path)
+            elif (
+                normalized not in COMPOSE_TOP_LEVEL_KEYS
+                and not normalized.startswith("x-")
+                and isinstance(value, dict)
+            ):
+                # Compose v1 files declare services at the document root.
+                DockerHandlers._validate_compose_service(value, path)
+
+    @staticmethod
+    def _validate_compose_services(services: Any, path: str) -> None:
+        if not isinstance(services, dict):
+            raise ValueError("Compose services must be a mapping")
+        for service_name, service in services.items():
+            DockerHandlers._validate_compose_service(
+                service, f"{path}.{service_name}")
+
+    @staticmethod
+    def _validate_compose_service(service: Any, path: str) -> None:
+        if not isinstance(service, dict):
+            raise ValueError(f"Compose service must be a mapping ({path})")
+        for key, value in service.items():
+            key_str = str(key)
+            normalized = key_str.lower()
+            child_path = f"{path}.{key_str}"
+            if normalized in FORBIDDEN_COMPOSE_KEYS:
+                raise ValueError(
+                    f"Compose key '{key_str}' is not allowed ({child_path})")
+            if normalized in COMPOSE_PASSTHROUGH_MAP_KEYS:
+                continue
+            DockerHandlers._reject_forbidden_nested_keys(value, child_path)
+
+    @staticmethod
+    def _reject_forbidden_nested_keys(node: Any, path: str) -> None:
+        if isinstance(node, dict):
+            for key, value in node.items():
+                key_str = str(key)
+                child_path = f"{path}.{key_str}"
+                if key_str.lower() in FORBIDDEN_COMPOSE_KEYS:
+                    raise ValueError(
+                        f"Compose key '{key_str}' is not allowed ({child_path})")
+                DockerHandlers._reject_forbidden_nested_keys(value, child_path)
+            return
+        if isinstance(node, list):
+            for index, item in enumerate(node):
+                DockerHandlers._reject_forbidden_nested_keys(
+                    item, f"{path}[{index}]")
+
+    @staticmethod
+    def _reject_docker_engine_socket_refs(node: Any, path: str) -> None:
+        if isinstance(node, dict):
+            for key, value in node.items():
+                key_str = str(key)
+                child_path = f"{path}.{key_str}"
+                if DockerHandlers._contains_docker_engine_socket(key_str):
+                    raise ValueError(
+                        "Docker engine socket references are not allowed "
+                        f"({child_path})")
+                DockerHandlers._reject_docker_engine_socket_refs(
+                    value, child_path)
+            return
+        if isinstance(node, list):
+            for index, item in enumerate(node):
+                DockerHandlers._reject_docker_engine_socket_refs(
+                    item, f"{path}[{index}]")
+            return
+        if isinstance(node, str) and DockerHandlers._contains_docker_engine_socket(node):
+            raise ValueError(
+                f"Docker engine socket references are not allowed ({path})")
+
+    @staticmethod
+    def _contains_docker_engine_socket(value: str) -> bool:
+        lowered = value.lower().replace("\\", "/")
+        return any(marker in lowered for marker in DOCKER_ENGINE_SOCKET_MARKERS)
 
     @staticmethod
     def _save_compose_file(yaml_content: dict, project_name: str) -> str:
