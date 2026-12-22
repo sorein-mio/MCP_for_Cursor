@@ -115,7 +115,7 @@ async def handle_list_tools() -> List[types.Tool]:
         ),
         types.Tool(
             name="deploy-compose",
-            description="Deploy a new Docker Compose stack. Existing project names are rejected.",
+            description="Deploy a new Docker Compose stack. Existing project names are rejected. Privileged mode, host mounts, host namespaces, extra capabilities, devices, and Docker engine socket access are refused.",
             inputSchema={
                 "type": "object",
                 "properties": {
