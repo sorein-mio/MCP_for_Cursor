@@ -8,7 +8,12 @@ import pytest
 import pytest_asyncio
 from mcp.server import Server
 
-from mcp_text_editor.server import app
+# Existing tests use pytest tmp paths and NamedTemporaryFile locations outside
+# the process cwd. Set this before importing the server, which constructs
+# TextEditor handlers. Security tests pass an explicit allowed_root instead.
+os.environ.setdefault("MCP_TEXT_EDITOR_ROOT", os.path.abspath(os.sep))
+
+from mcp_text_editor.server import app  # noqa: E402
 
 
 @pytest.fixture

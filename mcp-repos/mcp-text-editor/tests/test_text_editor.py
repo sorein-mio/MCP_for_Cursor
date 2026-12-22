@@ -1,5 +1,7 @@
 """Tests for the TextEditor class."""
 
+from pathlib import Path
+
 import pytest
 
 from mcp_text_editor.text_editor import EditPatch, TextEditor
@@ -244,16 +246,17 @@ async def test_file_hash_mismatch(editor, tmp_path):
 
 
 @pytest.mark.asyncio
-async def test_path_traversal_prevention(editor, tmp_path):
+async def test_path_traversal_prevention(tmp_path):
     """Test prevention of path traversal attacks."""
+    editor = TextEditor(allowed_root=tmp_path)
     test_file = tmp_path / "test.txt"
     test_file.write_text("Some content\n")
-    unsafe_path = str(test_file) + "/.."  # Try to traverse up
+    unsafe_path = str(tmp_path / ".." / "outside.txt")
 
     # Test read operation
     with pytest.raises(ValueError) as excinfo:
         await editor.read_file_contents(unsafe_path)
-    assert "Path traversal not allowed" in str(excinfo.value)
+    assert "Path is outside the allowed root" in str(excinfo.value)
 
     # Test write operation
     with pytest.raises(ValueError) as excinfo:
@@ -262,7 +265,71 @@ async def test_path_traversal_prevention(editor, tmp_path):
             "",
             [{"start": 1, "contents": "malicious content\n", "range_hash": None}],
         )
-    assert "Path traversal not allowed" in str(excinfo.value)
+    assert "Path is outside the allowed root" in str(excinfo.value)
+
+
+@pytest.mark.asyncio
+async def test_absolute_path_outside_allowed_root_is_rejected(tmp_path):
+    """Absolute paths without '..' must still stay inside the allowed root."""
+    editor = TextEditor(allowed_root=tmp_path)
+    outside = Path("/etc/hostname")
+
+    with pytest.raises(ValueError, match="outside the allowed root"):
+        await editor.read_file_contents(str(outside))
+
+    target = tmp_path.parent / "outside-write.txt"
+    with pytest.raises(ValueError, match="outside the allowed root"):
+        await editor.edit_file_contents(
+            str(target),
+            "",
+            [{"start": 1, "end": None, "contents": "pwned\n", "range_hash": ""}],
+        )
+    assert not target.exists()
+
+
+@pytest.mark.asyncio
+async def test_symlink_escape_is_rejected(tmp_path):
+    """Symlinks that resolve outside the allowed root must be rejected."""
+    editor = TextEditor(allowed_root=tmp_path)
+    outside = tmp_path.parent / "secret-outside.txt"
+    outside.write_text("secret\n")
+    link = tmp_path / "escape-link.txt"
+    link.symlink_to(outside)
+
+    try:
+        with pytest.raises(ValueError, match="outside the allowed root"):
+            await editor.read_file_contents(str(link))
+    finally:
+        if outside.exists():
+            outside.unlink()
+
+
+@pytest.mark.asyncio
+async def test_path_inside_allowed_root_is_readable(tmp_path):
+    """Files inside the allowed root remain accessible."""
+    editor = TextEditor(allowed_root=tmp_path)
+    test_file = tmp_path / "inside.txt"
+    test_file.write_text("inside\n")
+
+    content, _, _, _, _, _ = await editor.read_file_contents(str(test_file))
+    assert content == "inside\n"
+
+
+@pytest.mark.asyncio
+async def test_edit_does_not_create_parents_outside_allowed_root(tmp_path):
+    """Parent directories must not be created for paths outside the jail."""
+    editor = TextEditor(allowed_root=tmp_path)
+    nested = tmp_path.parent / "escaped-dir" / "nested.txt"
+
+    with pytest.raises(ValueError, match="outside the allowed root"):
+        await editor.edit_file_contents(
+            str(nested),
+            "",
+            [{"start": 1, "end": None, "contents": "nested\n", "range_hash": ""}],
+        )
+
+    assert not nested.exists()
+    assert not nested.parent.exists()
 
 
 @pytest.mark.asyncio

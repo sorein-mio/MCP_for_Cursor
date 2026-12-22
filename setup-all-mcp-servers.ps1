@@ -62,7 +62,10 @@ $mcpJson = @"
         "-m",
         "mcp_text_editor"
       ],
-      "cwd": "\${workspaceRoot}/mcp-repos/mcp-text-editor"
+      "cwd": "\${workspaceRoot}/mcp-repos/mcp-text-editor",
+      "env": {
+        "MCP_TEXT_EDITOR_ROOT": "\${workspaceFolder}"
+      }
     },
     "filesystem": {
       "command": "npx",

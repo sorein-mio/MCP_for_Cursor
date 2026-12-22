@@ -364,8 +364,8 @@ The server handles various error cases:
 
 ## Security Considerations
 
-- File Path Validation: The server validates all file paths to prevent directory traversal attacks
-- Access Control: Proper file system permissions should be set to restrict access to authorized directories
+- File Path Validation: Paths are resolved with symlinks followed and must stay inside an allowed root (`MCP_TEXT_EDITOR_ROOT`, otherwise the process working directory)
+- Access Control: Set `MCP_TEXT_EDITOR_ROOT` to the workspace or another explicit directory; do not rely on a `..` substring check
 - Hash Validation: All file modifications are validated using SHA-256 hashes to prevent race conditions
 - Input Sanitization: All user inputs are properly sanitized and validated
 - Error Handling: Sensitive information is not exposed in error messages
