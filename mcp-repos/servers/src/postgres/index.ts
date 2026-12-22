@@ -115,7 +115,13 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
     const client = await pool.connect();
     try {
       await client.query("BEGIN TRANSACTION READ ONLY");
-      const result = await client.query(sql);
+      // Parameterless query strings use the simple protocol, which executes
+      // every statement in the string. That lets COMMIT end READ ONLY and
+      // then run writes. The extended protocol accepts only one statement.
+      const result = await client.query({
+        text: sql,
+        queryMode: "extended",
+      } as pg.QueryConfig);
       return {
         content: [{ type: "text", text: JSON.stringify(result.rows, null, 2) }],
         isError: false,
