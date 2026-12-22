@@ -7,7 +7,8 @@ A Model Context Protocol server that provides browser automation capabilities us
 ### Tools
 
 - **puppeteer_navigate**
-  - Navigate to any URL in the browser
+  - Navigate to a public `http` or `https` URL in the browser
+  - `file:`, loopback, private, link-local, and cloud metadata addresses are rejected
   - Input: `url` (string)
 
 - **puppeteer_screenshot**
@@ -61,6 +62,7 @@ The server provides access to two types of resources:
 - Screenshot capabilities
 - JavaScript execution
 - Basic web interaction (navigation, clicking, form filling)
+- Navigation is limited to public `http`/`https` URLs; local files and internal addresses are blocked even if a page redirects or loads them as subresources
 
 ## Configuration to use Puppeteer Server
 Here's the Claude Desktop configuration to use the Puppeter server:

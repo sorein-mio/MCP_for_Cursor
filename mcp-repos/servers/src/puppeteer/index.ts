@@ -12,13 +12,18 @@ import {
   ImageContent,
   Tool,
 } from "@modelcontextprotocol/sdk/types.js";
-import puppeteer, { Browser, Page } from "puppeteer";
+import puppeteer, { Browser, HTTPRequest, Page } from "puppeteer";
+import {
+  assertSafeNavigationUrl,
+  assertSafePageUrl,
+  assertSafeRequestUrl,
+} from "./url-policy.js";
 
 // Define the tools once to avoid repetition
 const TOOLS: Tool[] = [
   {
     name: "puppeteer_navigate",
-    description: "Navigate to a URL",
+    description: "Navigate to a public http or https URL",
     inputSchema: {
       type: "object",
       properties: {
@@ -114,6 +119,11 @@ async function ensureBrowser() {
     const pages = await browser.pages();
     page = pages[0];
 
+    await page.setRequestInterception(true);
+    page.on("request", (request: HTTPRequest) => {
+      void handleInterceptedRequest(request);
+    });
+
     page.on("console", (msg) => {
       const logEntry = `[${msg.type()}] ${msg.text()}`;
       consoleLogs.push(logEntry);
@@ -135,19 +145,62 @@ declare global {
   }
 }
 
+async function handleInterceptedRequest(request: HTTPRequest): Promise<void> {
+  try {
+    await assertSafeRequestUrl(request.url());
+    if (request.isInterceptResolutionHandled()) {
+      return;
+    }
+    await request.continue();
+  } catch {
+    if (request.isInterceptResolutionHandled()) {
+      return;
+    }
+    await request.abort("blockedbyclient");
+  }
+}
+
+async function assertCurrentPageSafe(page: Page): Promise<void> {
+  await assertSafePageUrl(page.url());
+}
+
+function toolError(text: string): CallToolResult {
+  return {
+    content: [{
+      type: "text",
+      text,
+    }],
+    isError: true,
+  };
+}
+
 async function handleToolCall(name: string, args: any): Promise<CallToolResult> {
   const page = await ensureBrowser();
 
+  if (name !== "puppeteer_navigate") {
+    try {
+      await assertCurrentPageSafe(page);
+    } catch (error) {
+      return toolError(`Action blocked: ${(error as Error).message}`);
+    }
+  }
+
   switch (name) {
     case "puppeteer_navigate":
-      await page.goto(args.url);
-      return {
-        content: [{
-          type: "text",
-          text: `Navigated to ${args.url}`,
-        }],
-        isError: false,
-      };
+      try {
+        await assertSafeNavigationUrl(args.url);
+        await page.goto(args.url);
+        await assertCurrentPageSafe(page);
+        return {
+          content: [{
+            type: "text",
+            text: `Navigated to ${args.url}`,
+          }],
+          isError: false,
+        };
+      } catch (error) {
+        return toolError(`Navigation blocked or failed: ${(error as Error).message}`);
+      }
 
     case "puppeteer_screenshot": {
       const width = args.width ?? 800;
