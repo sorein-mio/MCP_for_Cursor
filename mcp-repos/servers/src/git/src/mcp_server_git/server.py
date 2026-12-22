@@ -73,6 +73,43 @@ class GitTools(str, Enum):
     SHOW = "git_show"
     INIT = "git_init"
 
+def reject_git_option(value: str, argument_name: str) -> str:
+    """Reject values that Git would parse as command-line options."""
+    if not isinstance(value, str) or value.startswith("-"):
+        raise ValueError(
+            f"Invalid {argument_name}: '{value}' cannot start with '-'"
+        )
+    return value
+
+def resolve_fs_path(path: Path | str) -> Path:
+    try:
+        return Path(path).expanduser().resolve()
+    except (OSError, RuntimeError) as exc:
+        raise ValueError(f"Invalid path: {path}") from exc
+
+def ensure_repo_path_allowed(repo_path: Path | str, allowed_roots: Sequence[str | Path]) -> Path:
+    """Resolve repo_path and require it to sit inside an allowed root."""
+    resolved = resolve_fs_path(repo_path)
+    if not allowed_roots:
+        raise ValueError(
+            "Repository path is not allowed: no allowed repositories are configured"
+        )
+
+    for root in allowed_roots:
+        try:
+            resolved_root = resolve_fs_path(root)
+        except ValueError:
+            continue
+        try:
+            resolved.relative_to(resolved_root)
+            return resolved
+        except ValueError:
+            continue
+
+    raise ValueError(
+        f"Repository path '{repo_path}' is outside the allowed repositories"
+    )
+
 def git_status(repo: git.Repo) -> str:
     return repo.git.status()
 
@@ -83,6 +120,7 @@ def git_diff_staged(repo: git.Repo) -> str:
     return repo.git.diff("--cached")
 
 def git_diff(repo: git.Repo, target: str) -> str:
+    reject_git_option(target, "target")
     return repo.git.diff(target)
 
 def git_commit(repo: git.Repo, message: str) -> str:
@@ -90,6 +128,8 @@ def git_commit(repo: git.Repo, message: str) -> str:
     return f"Changes committed successfully with hash {commit.hexsha}"
 
 def git_add(repo: git.Repo, files: list[str]) -> str:
+    for file_path in files:
+        reject_git_option(file_path, "file")
     repo.index.add(files)
     return "Files staged successfully"
 
@@ -110,7 +150,9 @@ def git_log(repo: git.Repo, max_count: int = 10) -> list[str]:
     return log
 
 def git_create_branch(repo: git.Repo, branch_name: str, base_branch: str | None = None) -> str:
+    reject_git_option(branch_name, "branch_name")
     if base_branch:
+        reject_git_option(base_branch, "base_branch")
         base = repo.refs[base_branch]
     else:
         base = repo.active_branch
@@ -119,6 +161,7 @@ def git_create_branch(repo: git.Repo, branch_name: str, base_branch: str | None 
     return f"Created branch '{branch_name}' from '{base.name}'"
 
 def git_checkout(repo: git.Repo, branch_name: str) -> str:
+    reject_git_option(branch_name, "branch_name")
     repo.git.checkout(branch_name)
     return f"Switched to branch '{branch_name}'"
 
@@ -130,6 +173,7 @@ def git_init(repo_path: str) -> str:
         return f"Error initializing repository: {str(e)}"
 
 def git_show(repo: git.Repo, revision: str) -> str:
+    reject_git_option(revision, "revision")
     commit = repo.commit(revision)
     output = [
         f"Commit: {commit.hexsha}\n"
@@ -225,7 +269,7 @@ async def serve(repository: Path | None) -> None:
             )
         ]
 
-    async def list_repos() -> Sequence[str]:
+    async def list_allowed_roots() -> Sequence[str]:
         async def by_roots() -> Sequence[str]:
             if not isinstance(server.request_context.session, ServerSession):
                 raise TypeError("server.request_context.session must be a ServerSession")
@@ -237,15 +281,7 @@ async def serve(repository: Path | None) -> None:
 
             roots_result: ListRootsResult = await server.request_context.session.list_roots()
             logger.debug(f"Roots result: {roots_result}")
-            repo_paths = []
-            for root in roots_result.roots:
-                path = root.uri.path
-                try:
-                    git.Repo(path)
-                    repo_paths.append(str(path))
-                except git.InvalidGitRepositoryError:
-                    pass
-            return repo_paths
+            return [str(root.uri.path) for root in roots_result.roots if root.uri.path]
 
         def by_commandline() -> Sequence[str]:
             return [str(repository)] if repository is not None else []
@@ -254,10 +290,27 @@ async def serve(repository: Path | None) -> None:
         root_repos = await by_roots()
         return [*root_repos, *cmd_repos]
 
+    async def list_repos() -> Sequence[str]:
+        repo_paths = []
+        for path in await list_allowed_roots():
+            try:
+                git.Repo(path)
+                repo_paths.append(str(path))
+            except git.InvalidGitRepositoryError:
+                pass
+        return repo_paths
+
     @server.call_tool()
     async def call_tool(name: str, arguments: dict) -> list[TextContent]:
-        repo_path = Path(arguments["repo_path"])
-        
+        # git_init may target a directory that is not a repository yet, so it is
+        # confined to CLI/MCP roots. Every other tool must stay inside list_repos().
+        if name == GitTools.INIT:
+            allowed_paths = await list_allowed_roots()
+        else:
+            allowed_paths = await list_repos()
+
+        repo_path = ensure_repo_path_allowed(arguments["repo_path"], allowed_paths)
+
         # Handle git init separately since it doesn't require an existing repo
         if name == GitTools.INIT:
             result = git_init(str(repo_path))
@@ -265,7 +318,7 @@ async def serve(repository: Path | None) -> None:
                 type="text",
                 text=result
             )]
-            
+
         # For all other commands, we need an existing repo
         repo = git.Repo(repo_path)
 
