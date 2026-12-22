@@ -39,6 +39,23 @@ const allowedDirectories = args.map(dir =>
   normalizePath(path.resolve(expandHome(dir)))
 );
 
+// True when candidatePath is the allowed directory itself or a path inside it.
+// path.relative is used so a sibling that only shares a string prefix
+// (e.g. /home/user/project vs /home/user/project-secrets) is rejected.
+function isPathInsideDirectory(allowedDir: string, candidatePath: string): boolean {
+  const relativePath = path.relative(allowedDir, candidatePath);
+  return (
+    relativePath === "" ||
+    (relativePath !== ".." &&
+      !relativePath.startsWith(`..${path.sep}`) &&
+      !path.isAbsolute(relativePath))
+  );
+}
+
+function isAllowedPath(candidatePath: string): boolean {
+  return allowedDirectories.some(dir => isPathInsideDirectory(dir, candidatePath));
+}
+
 // Validate that all directories exist and are accessible
 await Promise.all(args.map(async (dir) => {
   try {
@@ -63,7 +80,7 @@ async function validatePath(requestedPath: string): Promise<string> {
   const normalizedRequested = normalizePath(absolute);
 
   // Check if path is within allowed directories
-  const isAllowed = allowedDirectories.some(dir => normalizedRequested.startsWith(dir));
+  const isAllowed = isAllowedPath(normalizedRequested);
   if (!isAllowed) {
     throw new Error(`Access denied - path outside allowed directories: ${absolute} not in ${allowedDirectories.join(', ')}`);
   }
@@ -72,7 +89,7 @@ async function validatePath(requestedPath: string): Promise<string> {
   try {
     const realPath = await fs.realpath(absolute);
     const normalizedReal = normalizePath(realPath);
-    const isRealPathAllowed = allowedDirectories.some(dir => normalizedReal.startsWith(dir));
+    const isRealPathAllowed = isAllowedPath(normalizedReal);
     if (!isRealPathAllowed) {
       throw new Error("Access denied - symlink target outside allowed directories");
     }
@@ -83,7 +100,7 @@ async function validatePath(requestedPath: string): Promise<string> {
     try {
       const realParentPath = await fs.realpath(parentDir);
       const normalizedParent = normalizePath(realParentPath);
-      const isParentAllowed = allowedDirectories.some(dir => normalizedParent.startsWith(dir));
+      const isParentAllowed = isAllowedPath(normalizedParent);
       if (!isParentAllowed) {
         throw new Error("Access denied - parent directory outside allowed directories");
       }
