@@ -89,8 +89,19 @@ class DockerComposeExecutor(DockerExecutorBase):
             *args
         ]
 
+    async def list_project_names(self) -> List[str]:
+        if platform.system() == 'Windows':
+            cmd = "docker compose ls -a -q"
+        else:
+            cmd = [self.docker_cmd, "compose", "ls", "-a", "-q"]
+        code, out, err = await self.executor.execute(cmd)
+        if code != 0:
+            raise RuntimeError(
+                f"Failed to list existing compose projects: {err or out}")
+        return [line.strip() for line in out.splitlines() if line.strip()]
+
     async def down(self) -> Tuple[int, str, str]:
-        return await self.run_command("down", "--volumes")
+        return await self.run_command("down")
 
     async def pull(self) -> Tuple[int, str, str]:
         return await self.run_command("pull")

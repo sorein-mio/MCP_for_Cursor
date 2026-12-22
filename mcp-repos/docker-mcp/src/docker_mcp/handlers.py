@@ -1,12 +1,14 @@
 from typing import List, Dict, Any
 import asyncio
 import os
+import re
 import yaml
 import platform
 from python_on_whales import DockerClient
 from mcp.types import TextContent, Tool, Prompt, PromptArgument, GetPromptResult, PromptMessage
 from .docker_executor import DockerComposeExecutor
 docker_client = DockerClient()
+PROJECT_NAME_PATTERN = re.compile(r"^[a-z0-9][a-z0-9_-]*$")
 
 
 async def parse_port_mapping(host_key: str, container_port: str | int) -> tuple[str, str] | tuple[str, str, str]:
@@ -76,12 +78,16 @@ class DockerHandlers:
                 raise ValueError(
                     "Missing required compose_yaml or project_name")
 
+            DockerHandlers._validate_project_name(project_name)
+
             yaml_content = DockerHandlers._process_yaml(
                 compose_yaml, debug_info)
             compose_path = DockerHandlers._save_compose_file(
                 yaml_content, project_name)
 
             try:
+                await DockerHandlers._reject_existing_project(
+                    compose_path, project_name, debug_info)
                 result = await DockerHandlers._deploy_stack(compose_path, project_name, debug_info)
                 return [TextContent(type="text", text=result)]
             finally:
@@ -90,6 +96,24 @@ class DockerHandlers:
         except Exception as e:
             debug_output = "\n".join(debug_info)
             return [TextContent(type="text", text=f"Error deploying compose stack: {str(e)}\n\nDebug Information:\n{debug_output}")]
+
+    @staticmethod
+    def _validate_project_name(project_name: Any) -> None:
+        if not isinstance(project_name, str) or not PROJECT_NAME_PATTERN.fullmatch(project_name):
+            raise ValueError(
+                "Invalid project_name: must match ^[a-z0-9][a-z0-9_-]*$")
+
+    @staticmethod
+    async def _reject_existing_project(
+            compose_path: str, project_name: str, debug_info: List[str]) -> None:
+        compose = DockerComposeExecutor(compose_path, project_name)
+        existing_projects = await compose.list_project_names()
+        debug_info.append(
+            f"Existing compose projects: {', '.join(existing_projects) or '(none)'}")
+        if project_name in existing_projects:
+            raise ValueError(
+                f"Compose project '{project_name}' already exists; "
+                "refusing to replace or tear down an existing stack")
 
     @staticmethod
     def _process_yaml(compose_yaml: str, debug_info: List[str]) -> dict:
@@ -126,23 +150,15 @@ class DockerHandlers:
     async def _deploy_stack(compose_path: str, project_name: str, debug_info: List[str]) -> str:
         compose = DockerComposeExecutor(compose_path, project_name)
 
-        for command in [compose.down, compose.up]:
-            try:
-                code, out, err = await command()
-                debug_info.extend([
-                    f"\n=== {command.__name__.capitalize()} Command ===",
-                    f"Return Code: {code}",
-                    f"Stdout: {out}",
-                    f"Stderr: {err}"
-                ])
-
-                if code != 0 and command == compose.up:
-                    raise Exception(f"Deploy failed with code {code}: {err}")
-            except Exception as e:
-                if command != compose.down:
-                    raise e
-                debug_info.append(f"Warning during {
-                                  command.__name__}: {str(e)}")
+        code, out, err = await compose.up()
+        debug_info.extend([
+            "\n=== Up Command ===",
+            f"Return Code: {code}",
+            f"Stdout: {out}",
+            f"Stderr: {err}"
+        ])
+        if code != 0:
+            raise Exception(f"Deploy failed with code {code}: {err}")
 
         code, out, err = await compose.ps()
         service_info = out if code == 0 else "Unable to list services"

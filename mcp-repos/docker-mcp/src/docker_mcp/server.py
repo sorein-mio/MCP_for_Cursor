@@ -115,7 +115,7 @@ async def handle_list_tools() -> List[types.Tool]:
         ),
         types.Tool(
             name="deploy-compose",
-            description="Deploy a Docker Compose stack",
+            description="Deploy a new Docker Compose stack. Existing project names are rejected.",
             inputSchema={
                 "type": "object",
                 "properties": {
