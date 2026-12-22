@@ -1,5 +1,10 @@
 import { z } from "zod";
-import { githubRequest } from "../common/utils.js";
+import {
+  githubRequest,
+  validateBranchName,
+  validateOwnerName,
+  validateRepositoryName,
+} from "../common/utils.js";
 import {
   GitHubContentSchema,
   GitHubAuthorSchema,
@@ -67,6 +72,14 @@ export const GitHubCreateUpdateFileResponseSchema = z.object({
 // Type exports
 export type FileOperation = z.infer<typeof FileOperationSchema>;
 export type GitHubCreateUpdateFileResponse = z.infer<typeof GitHubCreateUpdateFileResponseSchema>;
+
+function encodePathSegments(value: string): string {
+  return value.split("/").map((segment) => encodeURIComponent(segment)).join("/");
+}
+
+function repoApiBase(owner: string, repo: string): string {
+  return `https://api.github.com/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}`;
+}
 
 // Function implementations
 export async function getFileContents(
@@ -144,7 +157,7 @@ async function createTree(
   }));
 
   const response = await githubRequest(
-    `https://api.github.com/repos/${owner}/${repo}/git/trees`,
+    `${repoApiBase(owner, repo)}/git/trees`,
     {
       method: "POST",
       body: {
@@ -165,7 +178,7 @@ async function createCommit(
   parents: string[]
 ) {
   const response = await githubRequest(
-    `https://api.github.com/repos/${owner}/${repo}/git/commits`,
+    `${repoApiBase(owner, repo)}/git/commits`,
     {
       method: "POST",
       body: {
@@ -185,13 +198,17 @@ async function updateReference(
   ref: string,
   sha: string
 ) {
+  if (!ref.startsWith("heads/") || ref.includes("..") || ref.includes("%")) {
+    throw new Error("Invalid branch ref");
+  }
+
   const response = await githubRequest(
-    `https://api.github.com/repos/${owner}/${repo}/git/refs/${ref}`,
+    `${repoApiBase(owner, repo)}/git/refs/${encodePathSegments(ref)}`,
     {
       method: "PATCH",
       body: {
         sha,
-        force: true,
+        force: false,
       },
     }
   );
@@ -206,14 +223,21 @@ export async function pushFiles(
   files: FileOperation[],
   message: string
 ) {
+  const safeOwner = validateOwnerName(owner);
+  const safeRepo = validateRepositoryName(repo);
+  const safeBranch = validateBranchName(branch);
+  if (safeBranch.includes("%")) {
+    throw new Error("Branch name cannot contain '%'");
+  }
+
   const refResponse = await githubRequest(
-    `https://api.github.com/repos/${owner}/${repo}/git/refs/heads/${branch}`
+    `${repoApiBase(safeOwner, safeRepo)}/git/refs/heads/${encodePathSegments(safeBranch)}`
   );
 
   const ref = GitHubReferenceSchema.parse(refResponse);
   const commitSha = ref.object.sha;
 
-  const tree = await createTree(owner, repo, files, commitSha);
-  const commit = await createCommit(owner, repo, message, tree.sha, [commitSha]);
-  return await updateReference(owner, repo, `heads/${branch}`, commit.sha);
+  const tree = await createTree(safeOwner, safeRepo, files, commitSha);
+  const commit = await createCommit(safeOwner, safeRepo, message, tree.sha, [commitSha]);
+  return await updateReference(safeOwner, safeRepo, `heads/${safeBranch}`, commit.sha);
 }
