@@ -3,6 +3,7 @@
 import hashlib
 import logging
 import os
+from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
 from .models import DeleteTextFileContentsRequest, EditPatch, FileRanges
@@ -10,14 +11,32 @@ from .service import TextEditorService
 
 logger = logging.getLogger(__name__)
 
+ALLOWED_ROOT_ENV = "MCP_TEXT_EDITOR_ROOT"
+
 
 class TextEditor:
     """Handles text file operations with security checks and conflict detection."""
 
-    def __init__(self):
-        """Initialize TextEditor."""
+    def __init__(self, allowed_root: str | os.PathLike | None = None):
+        """Initialize TextEditor.
+
+        Args:
+            allowed_root: Directory that file operations must stay inside.
+                Defaults to MCP_TEXT_EDITOR_ROOT, then the process cwd.
+        """
         self._validate_environment()
         self.service = TextEditorService()
+        self.allowed_root = self._resolve_allowed_root(allowed_root)
+
+    @staticmethod
+    def _resolve_allowed_root(allowed_root: str | os.PathLike | None) -> Path:
+        """Resolve the directory that file operations are confined to."""
+        if allowed_root is not None:
+            root = Path(allowed_root)
+        else:
+            env_root = os.environ.get(ALLOWED_ROOT_ENV)
+            root = Path(env_root) if env_root else Path.cwd()
+        return root.expanduser().resolve()
 
     def create_error_response(
         self,
@@ -69,18 +88,25 @@ class TextEditor:
         """
         Validate if file path is allowed and secure.
 
+        Resolves the path (including symlinks) and requires it to stay inside
+        the configured allowed root. A substring check for '..' is not used,
+        because absolute paths can escape without containing that sequence.
+
         Args:
             file_path (str | os.PathLike): Path to validate
 
         Raises:
-            ValueError: If path is not allowed or contains dangerous patterns
+            ValueError: If path is not allowed or resolves outside the root
         """
-        # Convert path to string for checking
         path_str = str(file_path)
+        if not path_str:
+            raise ValueError("Path is outside the allowed root")
 
-        # Check for dangerous patterns
-        if ".." in path_str:
-            raise ValueError("Path traversal not allowed")
+        try:
+            resolved_path = Path(path_str).resolve(strict=False)
+            resolved_path.relative_to(self.allowed_root)
+        except (OSError, RuntimeError, ValueError) as exc:
+            raise ValueError("Path is outside the allowed root") from exc
 
     @staticmethod
     def calculate_hash(content: str) -> str:
@@ -533,6 +559,7 @@ class TextEditor:
             }
 
         try:
+            self._validate_file_path(file_path)
             (
                 current_content,
                 _,

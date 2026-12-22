@@ -1,5 +1,11 @@
 # Changelog
 
+## [Unreleased]
+
+### Fixed
+
+- Confine file operations to an allowed root after resolving paths, instead of only rejecting `..` substrings
+
 ## [1.1.0] - 2024-12-23
 
 ### Added

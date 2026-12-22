@@ -83,6 +83,9 @@ class DeleteTextFileContentsHandler(BaseHandler):
             if not os.path.isabs(file_path):
                 raise RuntimeError(f"File path must be absolute: {file_path}")
 
+            # Confine deletes to the allowed root before touching the service layer
+            self.editor._validate_file_path(file_path)
+
             # Check if file exists
             if not os.path.exists(file_path):
                 raise RuntimeError(f"File does not exist: {file_path}")
