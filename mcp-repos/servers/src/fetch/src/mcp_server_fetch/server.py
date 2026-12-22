@@ -1,3 +1,6 @@
+import asyncio
+import ipaddress
+import socket
 from typing import Annotated, Tuple
 from urllib.parse import urlparse, urlunparse
 
@@ -22,6 +25,116 @@ from pydantic import BaseModel, Field, AnyUrl
 
 DEFAULT_USER_AGENT_AUTONOMOUS = "ModelContextProtocol/1.0 (Autonomous; +https://github.com/modelcontextprotocol/servers)"
 DEFAULT_USER_AGENT_MANUAL = "ModelContextProtocol/1.0 (User-Specified; +https://github.com/modelcontextprotocol/servers)"
+
+_ALLOWED_SCHEMES = frozenset({"http", "https"})
+_BLOCKED_HOSTNAMES = frozenset({
+    "localhost",
+    "localhost.localdomain",
+    "metadata",
+    "metadata.google.internal",
+    "metadata.goog",
+    "instance-data",
+    "instance-data.ec2.internal",
+})
+# Explicit denylist: loopback, RFC1918, link-local, ULA, CGNAT metadata space.
+# Do not use ipaddress.is_private/is_global here: those flags also cover ranges
+# such as 198.18.0.0/15 that some resolvers use as fake-IP stand-ins for public hosts.
+_BLOCKED_NETWORKS = tuple(
+    ipaddress.ip_network(network)
+    for network in (
+        "0.0.0.0/8",
+        "10.0.0.0/8",
+        "100.64.0.0/10",
+        "127.0.0.0/8",
+        "169.254.0.0/16",
+        "172.16.0.0/12",
+        "192.168.0.0/16",
+        "224.0.0.0/4",
+        "::/128",
+        "::1/128",
+        "fc00::/7",
+        "fe80::/10",
+        "ff00::/8",
+    )
+)
+
+
+def _is_public_address(address: str) -> bool:
+    """Return True when address is allowed as a fetch destination."""
+    ip = ipaddress.ip_address(address.split("%", 1)[0])
+    if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped is not None:
+        ip = ip.ipv4_mapped
+    return not any(ip in network for network in _BLOCKED_NETWORKS)
+
+
+def _normalize_hostname(host: str) -> str:
+    return host.strip("[]").rstrip(".").lower()
+
+
+def _is_blocked_hostname(host: str) -> bool:
+    normalized = _normalize_hostname(host)
+    return normalized in _BLOCKED_HOSTNAMES or normalized.endswith(".localhost")
+
+
+async def _resolve_host(host: str) -> list[str]:
+    """Resolve host to every address the connector could use, including shorthand IP literals."""
+    infos = await asyncio.get_running_loop().getaddrinfo(host, None)
+    addresses: list[str] = []
+    for info in infos:
+        address = str(info[4][0])
+        if address not in addresses:
+            addresses.append(address)
+    return addresses
+
+
+async def assert_public_http_url(url: str) -> None:
+    """Refuse non-HTTP schemes and destinations that resolve to internal addresses."""
+    parsed = urlparse(url)
+    scheme = (parsed.scheme or "").lower()
+    if scheme not in _ALLOWED_SCHEMES:
+        raise McpError(ErrorData(
+            code=INVALID_PARAMS,
+            message=f"Refused to fetch {url}: only http and https URLs are allowed",
+        ))
+
+    host = parsed.hostname
+    if not host:
+        raise McpError(ErrorData(
+            code=INVALID_PARAMS,
+            message=f"Refused to fetch {url}: URL is missing a host",
+        ))
+
+    if _is_blocked_hostname(host):
+        raise McpError(ErrorData(
+            code=INVALID_PARAMS,
+            message=f"Refused to fetch {url}: {host} is a blocked internal or metadata hostname",
+        ))
+
+    try:
+        addresses = await _resolve_host(host)
+    except socket.gaierror as e:
+        raise McpError(ErrorData(
+            code=INVALID_PARAMS,
+            message=f"Refused to fetch {url}: could not resolve host {host}: {e}",
+        )) from e
+
+    if not addresses:
+        raise McpError(ErrorData(
+            code=INVALID_PARAMS,
+            message=f"Refused to fetch {url}: host {host} did not resolve to any address",
+        ))
+
+    for address in addresses:
+        if not _is_public_address(address):
+            raise McpError(ErrorData(
+                code=INVALID_PARAMS,
+                message=f"Refused to fetch {url}: {host} resolves to {address}, which is not a public address",
+            ))
+
+
+async def _refuse_unsafe_destination(request) -> None:
+    """httpx request hook: re-validate every request, including redirect hops."""
+    await assert_public_http_url(str(request.url))
 
 
 def extract_content_from_html(html: str) -> str:
@@ -71,8 +184,11 @@ async def check_may_autonomously_fetch_url(url: str, user_agent: str) -> None:
     from httpx import AsyncClient, HTTPError
 
     robot_txt_url = get_robots_txt_url(url)
+    await assert_public_http_url(url)
+    await assert_public_http_url(robot_txt_url)
 
     async with AsyncClient() as client:
+        client.event_hooks = {"request": [_refuse_unsafe_destination]}
         try:
             response = await client.get(
                 robot_txt_url,
@@ -116,7 +232,10 @@ async def fetch_url(
     """
     from httpx import AsyncClient, HTTPError
 
+    await assert_public_http_url(url)
+
     async with AsyncClient() as client:
+        client.event_hooks = {"request": [_refuse_unsafe_destination]}
         try:
             response = await client.get(
                 url,
