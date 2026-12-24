@@ -82,7 +82,12 @@ enum PromptName {
   COMPLEX = "complex_prompt",
 }
 
-export const createServer = () => {
+export type CreateServerOptions = {
+  enablePrintEnv?: boolean;
+};
+
+export const createServer = (options: CreateServerOptions = {}) => {
+  const enablePrintEnv = options.enablePrintEnv ?? true;
   const server = new Server(
     {
       name: "example-servers/everything",
@@ -316,11 +321,16 @@ export const createServer = () => {
         description: "Adds two numbers",
         inputSchema: zodToJsonSchema(AddSchema) as ToolInput,
       },
-      {
-        name: ToolName.PRINT_ENV,
-        description: "Prints all environment variables, helpful for debugging MCP server configuration",
-        inputSchema: zodToJsonSchema(PrintEnvSchema) as ToolInput,
-      },
+      ...(enablePrintEnv
+        ? [
+            {
+              name: ToolName.PRINT_ENV,
+              description:
+                "Prints all environment variables, helpful for debugging MCP server configuration",
+              inputSchema: zodToJsonSchema(PrintEnvSchema) as ToolInput,
+            } satisfies Tool,
+          ]
+        : []),
       {
         name: ToolName.LONG_RUNNING_OPERATION,
         description:
@@ -404,6 +414,9 @@ export const createServer = () => {
     }
 
     if (name === ToolName.PRINT_ENV) {
+      if (!enablePrintEnv) {
+        throw new Error(`Unknown tool: ${name}`);
+      }
       return {
         content: [
           {
