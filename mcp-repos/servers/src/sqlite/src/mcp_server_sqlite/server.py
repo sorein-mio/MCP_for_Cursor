@@ -347,8 +347,8 @@ async def main(db_path: str):
                 return [types.TextContent(type="text", text=str(results))]
 
             elif name == "write_query":
-                if arguments["query"].strip().upper().startswith("SELECT"):
-                    raise ValueError("SELECT queries are not allowed for write_query")
+                if not arguments["query"].strip().upper().startswith(("INSERT", "UPDATE", "DELETE")):
+                    raise ValueError("Only INSERT, UPDATE, or DELETE queries are allowed for write_query")
                 results = db._execute_query(arguments["query"])
                 return [types.TextContent(type="text", text=str(results))]
 
