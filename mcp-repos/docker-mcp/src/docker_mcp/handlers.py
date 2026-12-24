@@ -10,11 +10,13 @@ from .docker_executor import DockerComposeExecutor
 docker_client = DockerClient()
 PROJECT_NAME_PATTERN = re.compile(r"^[a-z0-9][a-z0-9_-]*$")
 # Host-equivalent Compose options: privileged mode, host namespaces, bind mounts,
-# extra capabilities, devices, engine-socket delegation, and host file reads.
+# extra capabilities, devices, engine-socket delegation, host file reads, and
+# provider services that execute a host binary during compose up.
 FORBIDDEN_COMPOSE_KEYS = frozenset({
     "privileged",
     "volumes",
     "network_mode",
+    "net",
     "pid",
     "ipc",
     "uts",
@@ -31,6 +33,7 @@ FORBIDDEN_COMPOSE_KEYS = frozenset({
     "env_file",
     "build",
     "label_file",
+    "provider",
 })
 # Top-level configs/secrets may only inline content; file/environment/external
 # load host files or the MCP process environment.
