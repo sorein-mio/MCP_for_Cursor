@@ -10,7 +10,7 @@ from .docker_executor import DockerComposeExecutor
 docker_client = DockerClient()
 PROJECT_NAME_PATTERN = re.compile(r"^[a-z0-9][a-z0-9_-]*$")
 # Host-equivalent Compose options: privileged mode, host namespaces, bind mounts,
-# extra capabilities, devices, and engine-socket delegation.
+# extra capabilities, devices, engine-socket delegation, and host file reads.
 FORBIDDEN_COMPOSE_KEYS = frozenset({
     "privileged",
     "volumes",
@@ -28,6 +28,14 @@ FORBIDDEN_COMPOSE_KEYS = frozenset({
     "use_api_socket",
     "include",
     "extends",
+    "env_file",
+    "build",
+    "label_file",
+})
+# Top-level configs/secrets may only inline content; file/environment/external
+# load host files or the MCP process environment.
+INLINE_FILE_OBJECT_KEYS = frozenset({
+    "content",
 })
 # User-defined maps whose keys are not Compose security options.
 COMPOSE_PASSTHROUGH_MAP_KEYS = frozenset({
@@ -178,6 +186,7 @@ class DockerHandlers:
         if not isinstance(yaml_content, dict):
             raise ValueError("Compose YAML must be a mapping")
         DockerHandlers._reject_docker_engine_socket_refs(yaml_content, "$")
+        DockerHandlers._reject_compose_interpolation(yaml_content, "$")
         DockerHandlers._validate_compose_document(yaml_content)
 
     @staticmethod
@@ -191,6 +200,9 @@ class DockerHandlers:
                     f"Compose key '{key_str}' is not allowed ({path})")
             if normalized == "services":
                 DockerHandlers._validate_compose_services(value, path)
+            elif normalized in {"configs", "secrets"}:
+                DockerHandlers._validate_inline_file_objects(
+                    value, path, normalized)
             elif (
                 normalized not in COMPOSE_TOP_LEVEL_KEYS
                 and not normalized.startswith("x-")
@@ -218,6 +230,9 @@ class DockerHandlers:
             if normalized in FORBIDDEN_COMPOSE_KEYS:
                 raise ValueError(
                     f"Compose key '{key_str}' is not allowed ({child_path})")
+            if normalized == "environment":
+                DockerHandlers._validate_environment_mapping(value, child_path)
+                continue
             if normalized in COMPOSE_PASSTHROUGH_MAP_KEYS:
                 continue
             DockerHandlers._reject_forbidden_nested_keys(value, child_path)
@@ -231,6 +246,10 @@ class DockerHandlers:
                 if key_str.lower() in FORBIDDEN_COMPOSE_KEYS:
                     raise ValueError(
                         f"Compose key '{key_str}' is not allowed ({child_path})")
+                if key_str.lower() == "environment":
+                    DockerHandlers._validate_environment_mapping(
+                        value, child_path)
+                    continue
                 DockerHandlers._reject_forbidden_nested_keys(value, child_path)
             return
         if isinstance(node, list):
@@ -264,6 +283,80 @@ class DockerHandlers:
     def _contains_docker_engine_socket(value: str) -> bool:
         lowered = value.lower().replace("\\", "/")
         return any(marker in lowered for marker in DOCKER_ENGINE_SOCKET_MARKERS)
+
+    @staticmethod
+    def _validate_inline_file_objects(
+            section: Any, path: str, kind: str) -> None:
+        if section is None:
+            return
+        if not isinstance(section, dict):
+            raise ValueError(f"Compose {kind} must be a mapping ({path})")
+        for name, spec in section.items():
+            item_path = f"{path}.{name}"
+            if not isinstance(spec, dict):
+                raise ValueError(
+                    f"Compose {kind} entries must inline content ({item_path})")
+            extra_keys = [
+                str(key) for key in spec
+                if str(key).lower() not in INLINE_FILE_OBJECT_KEYS
+            ]
+            if extra_keys:
+                raise ValueError(
+                    f"Compose {kind} entries may only use inline content "
+                    f"({item_path})")
+            content = None
+            for key, value in spec.items():
+                if str(key).lower() == "content":
+                    content = value
+            if not isinstance(content, str):
+                raise ValueError(
+                    f"Compose {kind} entries must inline content ({item_path})")
+
+    @staticmethod
+    def _validate_environment_mapping(environment: Any, path: str) -> None:
+        if environment is None:
+            return
+        if isinstance(environment, dict):
+            for key, value in environment.items():
+                if value is None:
+                    raise ValueError(
+                        "Compose environment entries must set an explicit "
+                        f"value ({path}.{key})")
+            return
+        if isinstance(environment, list):
+            for index, item in enumerate(environment):
+                if not isinstance(item, str) or "=" not in item:
+                    raise ValueError(
+                        "Compose environment list entries must use NAME=VALUE "
+                        f"({path}[{index}])")
+            return
+        raise ValueError(f"Compose environment must be a mapping or list ({path})")
+
+    @staticmethod
+    def _reject_compose_interpolation(node: Any, path: str) -> None:
+        if isinstance(node, dict):
+            for key, value in node.items():
+                key_str = str(key)
+                child_path = f"{path}.{key_str}"
+                if DockerHandlers._contains_compose_interpolation(key_str):
+                    raise ValueError(
+                        "Compose environment interpolation is not allowed "
+                        f"({child_path})")
+                DockerHandlers._reject_compose_interpolation(value, child_path)
+            return
+        if isinstance(node, list):
+            for index, item in enumerate(node):
+                DockerHandlers._reject_compose_interpolation(
+                    item, f"{path}[{index}]")
+            return
+        if isinstance(node, str) and DockerHandlers._contains_compose_interpolation(node):
+            raise ValueError(
+                f"Compose environment interpolation is not allowed ({path})")
+
+    @staticmethod
+    def _contains_compose_interpolation(value: str) -> bool:
+        # $$ is Compose's escape for a literal dollar; any remaining $ is interpolation.
+        return "$" in value.replace("$$", "")
 
     @staticmethod
     def _save_compose_file(yaml_content: dict, project_name: str) -> str:
